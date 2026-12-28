@@ -1,0 +1,87 @@
+name: Build unsigned IPA (free, for re-signing)
+
+# Free route: GitHub's macOS runner compiles an UNSIGNED .ipa.
+# No Apple Developer Program ($99/yr) needed for this step.
+# Install by re-signing with 全能签 / Sideloadly using a free Apple ID (7-day validity).
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  build-ios:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Generate icons (binary assets are not committed)
+        run: python3 scripts/make-icons.py
+
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Generate native iOS project
+        run: npx expo prebuild --platform ios --clean
+
+      - name: Install CocoaPods
+        run: cd ios && pod install
+
+      - name: Build unsigned .app
+        run: |
+          WORKSPACE=$(ls -d ios/*.xcworkspace | head -1)
+          SCHEME=$(basename "$WORKSPACE" .xcworkspace)
+          echo "Workspace: $WORKSPACE  Scheme: $SCHEME"
+          xcodebuild \
+            -workspace "$WORKSPACE" \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package unsigned IPA
+        run: |
+          APP=$(ls -d build/Build/Products/Release-iphoneos/*.app | head -1)
+          echo "App: $APP"
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          zip -r sweet-diary-unsigned.ipa Payload
+          ls -lh sweet-diary-unsigned.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sweet-diary-unsigned-ipa
+          path: sweet-diary-unsigned.ipa
+          retention-days: 30
+
+      - name: Publish IPA to Releases (durable download)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="ipa-$(date +%Y%m%d-%H%M%S)"
+          gh release create "$TAG" sweet-diary-unsigned.ipa \
+            --title "甜蜜日记未签名 IPA $TAG" \
+            --notes "未签名 IPA。用全能签导入后免费签名安装，7 天有效，到期重签。"
+
+      - name: Report failure as an issue
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh issue create \
+            --title "IPA 构建失败 $(date +%Y-%m-%d_%H:%M)" \
+            --body "构建运行失败，日志见：${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
